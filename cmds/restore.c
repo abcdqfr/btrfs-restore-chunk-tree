@@ -1205,7 +1205,8 @@ static int do_list_roots(struct btrfs_root *root)
 }
 
 static struct btrfs_root *open_fs(const char *dev, u64 root_location,
-				  int super_mirror, int list_roots)
+				  u64 chunk_location, int super_mirror,
+				  int list_roots)
 {
 	struct btrfs_fs_info *fs_info = NULL;
 	struct btrfs_root *root = NULL;
@@ -1224,8 +1225,11 @@ static struct btrfs_root *open_fs(const char *dev, u64 root_location,
 		oca.filename = dev;
 		oca.sb_bytenr = bytenr;
 		oca.root_tree_bytenr = root_location;
+		oca.chunk_tree_bytenr = chunk_location;
 		oca.flags = OPEN_CTREE_PARTIAL | OPEN_CTREE_NO_BLOCK_GROUPS |
 			    OPEN_CTREE_ALLOW_TRANSID_MISMATCH;
+		if (root_location && !chunk_location)
+			oca.flags |= OPEN_CTREE_RESELECT_CHUNK_FROM_ROOT_TREE;
 		fs_info = open_ctree_fs_info(&oca);
 		if (fs_info)
 			break;
@@ -1362,7 +1366,8 @@ static const char * const cmd_restore_usage[] = {
 	"Alternate starting point:",
 	OPTLINE("-f <bytenr>", "filesystem location"),
 	OPTLINE("-r|--root <rootid>", "root objectid"),
-	OPTLINE("-t <bytenr>", "tree location"),
+	OPTLINE("-t <bytenr>", "tree location (root tree bytenr)"),
+	OPTLINE("--chunk-root <bytenr>", "chunk tree bytenr (default: from -t root tree or superblock)"),
 	OPTLINE("-u|--super <mirror>", "super mirror"),
 	"",
 	"Other:",
@@ -1387,6 +1392,7 @@ static int cmd_restore(const struct cmd_struct *cmd, int argc, char **argv)
 	struct btrfs_key key;
 	char dir_name[PATH_MAX];
 	u64 tree_location = 0;
+	u64 chunk_location = 0;
 	u64 fs_location = 0;
 	u64 root_objectid = 0;
 	int len;
@@ -1402,10 +1408,13 @@ static int cmd_restore(const struct cmd_struct *cmd, int argc, char **argv)
 	optind = 0;
 	while (1) {
 		int opt;
-		enum { GETOPT_VAL_PATH_REGEX = GETOPT_VAL_FIRST };
+		enum { GETOPT_VAL_PATH_REGEX = GETOPT_VAL_FIRST,
+		       GETOPT_VAL_CHUNK_ROOT };
 		static const struct option long_options[] = {
 			{ "path-regex", required_argument, NULL,
 				GETOPT_VAL_PATH_REGEX },
+			{ "chunk-root", required_argument, NULL,
+				GETOPT_VAL_CHUNK_ROOT },
 			{ "dry-run", no_argument, NULL, 'D'},
 			{ "metadata", no_argument, NULL, 'm'},
 			{ "symlinks", no_argument, NULL, 'S'},
@@ -1440,6 +1449,9 @@ static int cmd_restore(const struct cmd_struct *cmd, int argc, char **argv)
 				break;
 			case 't':
 				tree_location = arg_strtou64(optarg);
+				break;
+			case GETOPT_VAL_CHUNK_ROOT:
+				chunk_location = arg_strtou64(optarg);
 				break;
 			case 'f':
 				fs_location = arg_strtou64(optarg);
@@ -1508,7 +1520,8 @@ static int cmd_restore(const struct cmd_struct *cmd, int argc, char **argv)
 		return 1;
 	}
 
-	root = open_fs(argv[optind], tree_location, super_mirror, list_roots);
+	root = open_fs(argv[optind], tree_location, chunk_location,
+		       super_mirror, list_roots);
 	if (root == NULL)
 		return 1;
 

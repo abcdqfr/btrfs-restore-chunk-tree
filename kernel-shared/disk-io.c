@@ -52,6 +52,14 @@
 #include "common/device-scan.h"
 #include "common/device-utils.h"
 
+/*
+ * Reselect chunk tree from root tree (for -t without --chunk-root).
+ * Defined after FREE_EXTENT_CACHE_BASED_TREE so free_mapping_cache_tree is in scope.
+ * Returns 0 on success or non-fatal (no reselect / fallback ok), negative on fatal error.
+ */
+static int do_chunk_reselect_from_root_tree(struct btrfs_fs_info *fs_info,
+					   u64 root_tree_bytenr);
+
 struct btrfs_fs_devices;
 struct btrfs_key;
 struct btrfs_super_block;
@@ -815,9 +823,6 @@ struct btrfs_root *btrfs_read_fs_root(struct btrfs_fs_info *fs_info,
 	if (location->objectid == BTRFS_RAID_STRIPE_TREE_OBJECTID)
 		return fs_info->stripe_root ? fs_info->stripe_root : ERR_PTR(-ENOENT);
 
-	if (location->objectid == BTRFS_REMAP_TREE_OBJECTID)
-		return fs_info->remap_root ?: ERR_PTR(-ENOENT);
-
 	BUG_ON(location->objectid == BTRFS_TREE_RELOC_OBJECTID);
 
 	node = rb_search(&fs_info->fs_root_tree, (void *)&objectid,
@@ -853,9 +858,6 @@ void btrfs_free_fs_info(struct btrfs_fs_info *fs_info)
 	if (fs_info->stripe_root)
 		kfree(fs_info->stripe_root);
 
-	if (fs_info->remap_root)
-		kfree(fs_info->remap_root);
-
 	free_global_roots_tree(&fs_info->global_roots_tree);
 	kfree(fs_info->tree_root);
 	kfree(fs_info->chunk_root);
@@ -882,13 +884,12 @@ struct btrfs_fs_info *btrfs_new_fs_info(int writable, u64 sb_bytenr)
 	fs_info->uuid_root = calloc(1, sizeof(struct btrfs_root));
 	fs_info->stripe_root = calloc(1, sizeof(struct btrfs_root));
 	fs_info->block_group_root = calloc(1, sizeof(struct btrfs_root));
-	fs_info->remap_root = calloc(1, sizeof(struct btrfs_root));
 	fs_info->super_copy = calloc(1, BTRFS_SUPER_INFO_SIZE);
 
 	if (!fs_info->tree_root || !fs_info->chunk_root || !fs_info->dev_root ||
 	    !fs_info->quota_root || !fs_info->uuid_root ||
 	    !fs_info->block_group_root || !fs_info->super_copy ||
-	    !fs_info->stripe_root || !fs_info->remap_root)
+	    !fs_info->stripe_root)
 		goto free_all;
 
 	extent_buffer_init_cache(fs_info);
@@ -1233,21 +1234,6 @@ tree_root:
 		return -EIO;
 	}
 
-	if (btrfs_fs_incompat(fs_info, REMAP_TREE) && btrfs_super_remap_root(sb) != 0) {
-		bytenr = btrfs_super_remap_root(sb);
-		gen = btrfs_super_remap_root_generation(sb);
-		level = btrfs_super_remap_root_level(sb);
-
-		root = fs_info->remap_root;
-		btrfs_setup_root(root, fs_info, BTRFS_REMAP_TREE_OBJECTID);
-
-		ret = read_root_node(fs_info, root, bytenr, gen, level);
-		if (ret) {
-			btrfs_warn(fs_info, "couldn't read remap root");
-			return ret;
-		}
-	}
-
 	return 0;
 }
 
@@ -1266,6 +1252,19 @@ int btrfs_setup_all_roots(struct btrfs_fs_info *fs_info, u64 root_tree_bytenr,
 	ret = load_global_roots(fs_info, flags);
 	if (ret)
 		return ret;
+
+	/*
+	 * When using an alternate root tree (-t) without explicit --chunk-root,
+	 * reselect the chunk tree from that root tree before loading device tree
+	 * so logical->physical mapping matches the metadata.
+	 */
+	if ((flags & OPEN_CTREE_RESELECT_CHUNK_FROM_ROOT_TREE) &&
+	    root_tree_bytenr && fs_info->tree_root && fs_info->tree_root->node &&
+	    fs_info->chunk_root && fs_info->chunk_root->node) {
+		ret = do_chunk_reselect_from_root_tree(fs_info, root_tree_bytenr);
+		if (ret)
+			return ret;
+	}
 
 	if (btrfs_fs_compat_ro(fs_info, BLOCK_GROUP_TREE) ||
 	    btrfs_super_flags(sb) & BTRFS_SUPER_FLAG_CHANGING_BG_TREE) {
@@ -1387,8 +1386,6 @@ void btrfs_release_all_roots(struct btrfs_fs_info *fs_info)
 		free_extent_buffer(fs_info->uuid_root->node);
 	if (fs_info->stripe_root)
 		free_extent_buffer(fs_info->stripe_root->node);
-	if (fs_info->remap_root)
-		free_extent_buffer(fs_info->remap_root->node);
 }
 
 static void free_map_lookup(struct cache_extent *ce)
@@ -1400,6 +1397,68 @@ static void free_map_lookup(struct cache_extent *ce)
 }
 
 FREE_EXTENT_CACHE_BASED_TREE(mapping_cache, free_map_lookup);
+
+/*
+ * Reselect chunk tree from the root tree (for btrfs restore -t without --chunk-root).
+ * Run before loading device tree so logical->physical mapping matches metadata.
+ */
+static int do_chunk_reselect_from_root_tree(struct btrfs_fs_info *fs_info,
+					   u64 root_tree_bytenr)
+{
+	struct btrfs_root_item chunk_ri;
+	struct btrfs_key chunk_key;
+	u64 old_chunk_bytenr;
+	u64 generation;
+	u8 level;
+	int ret;
+
+	ret = btrfs_find_last_root(fs_info->tree_root,
+				  BTRFS_CHUNK_TREE_OBJECTID,
+				  &chunk_ri, &chunk_key);
+	if (ret != 0)
+		return 0; /* no chunk in root tree or error, keep current chunk tree */
+
+	old_chunk_bytenr = btrfs_root_bytenr(&chunk_ri);
+	generation = btrfs_root_generation(&chunk_ri);
+	level = btrfs_root_level(&chunk_ri);
+
+	if (!old_chunk_bytenr || !IS_ALIGNED(old_chunk_bytenr, fs_info->sectorsize))
+		return 0;
+
+	{
+		struct extent_buffer *old_chunk_eb;
+		struct btrfs_tree_parent_check check = { 0 };
+
+		check.owner_root = BTRFS_CHUNK_TREE_OBJECTID;
+		check.transid = generation;
+		check.level = level;
+		old_chunk_eb = read_tree_block(fs_info, old_chunk_bytenr, &check);
+
+		if (IS_ERR(old_chunk_eb))
+			return 0;
+
+		free_extent_buffer(fs_info->chunk_root->node);
+		fs_info->chunk_root->node = old_chunk_eb;
+		free_mapping_cache_tree(&fs_info->mapping_tree.cache_tree);
+		cache_tree_init(&fs_info->mapping_tree.cache_tree);
+		ret = btrfs_read_sys_array(fs_info);
+		if (ret == 0)
+			ret = btrfs_read_chunk_tree(fs_info);
+		if (ret) {
+			free_extent_buffer(fs_info->chunk_root->node);
+			fs_info->chunk_root->node = NULL;
+			ret = btrfs_setup_chunk_tree_and_device_map(fs_info, 0);
+			if (ret)
+				return ret;
+		} else {
+			read_extent_buffer(old_chunk_eb,
+					   fs_info->chunk_tree_uuid,
+			   btrfs_header_chunk_tree_uuid(old_chunk_eb),
+			   BTRFS_UUID_SIZE);
+		}
+	}
+	return 0;
+}
 
 void btrfs_cleanup_all_caches(struct btrfs_fs_info *fs_info)
 {
@@ -1674,18 +1733,13 @@ static struct btrfs_fs_info *__open_ctree_fd(int fp, struct open_ctree_args *oca
 		goto out_chunk;
 	}
 
-	if (btrfs_fs_incompat(fs_info, REMAP_TREE)) {
-		btrfs_setup_root(fs_info->remap_root, fs_info,
-				 BTRFS_REMAP_TREE_OBJECTID);
-	}
-
 	eb = fs_info->chunk_root->node;
 	read_extent_buffer(eb, fs_info->chunk_tree_uuid,
 			   btrfs_header_chunk_tree_uuid(eb),
 			   BTRFS_UUID_SIZE);
 
-	ret = btrfs_setup_all_roots(fs_info, oca->root_tree_bytenr, flags);
-	if (ret && !(flags & __OPEN_CTREE_RETURN_CHUNK_ROOT) &&
+	ret = btrfs_setup_all_roots(fs_info, oca->root_tree_bytenr, oca->flags);
+	if (ret && !(oca->flags & __OPEN_CTREE_RETURN_CHUNK_ROOT) &&
 	    !fs_info->ignore_chunk_tree_error)
 		goto out_chunk;
 
@@ -2269,7 +2323,6 @@ int write_ctree_super(struct btrfs_trans_handle *trans)
 	struct btrfs_fs_info *fs_info = trans->fs_info;
 	struct btrfs_root *tree_root = fs_info->tree_root;
 	struct btrfs_root *chunk_root = fs_info->chunk_root;
-	struct btrfs_root *remap_root = fs_info->remap_root;
 
 	if (fs_info->readonly)
 		return 0;
@@ -2287,15 +2340,6 @@ int write_ctree_super(struct btrfs_trans_handle *trans)
 	btrfs_set_super_chunk_root_generation(fs_info->super_copy,
 				btrfs_header_generation(chunk_root->node));
 
-	if (btrfs_fs_incompat(fs_info, REMAP_TREE)) {
-		btrfs_set_super_remap_root(fs_info->super_copy,
-					   remap_root->node->start);
-		btrfs_set_super_remap_root_level(fs_info->super_copy,
-					btrfs_header_level(remap_root->node));
-		btrfs_set_super_remap_root_generation(fs_info->super_copy,
-				btrfs_header_generation(remap_root->node));
-	}
-
 	ret = write_all_supers(fs_info);
 	if (ret)
 		fprintf(stderr, "failed to write new super block err %d\n", ret);
@@ -2308,11 +2352,6 @@ int close_ctree_fs_info(struct btrfs_fs_info *fs_info)
 	int err = 0;
 	struct btrfs_trans_handle *trans;
 	struct btrfs_root *root = fs_info->tree_root;
-
-	if (fs_info->transaction_aborted && fs_info->running_transaction) {
-		btrfs_cleanup_aborted_transaction(fs_info);
-		goto skip_commit;
-	}
 
 	if (fs_info->last_trans_committed !=
 	    fs_info->generation) {
