@@ -59,6 +59,10 @@ struct btrfs_trans_handle;
 struct extent_buffer;
 struct rb_node;
 
+/* Forward declaration for chunk-tree reselection (restore -t). */
+static int chunk_tree_reselect_for_restore(struct btrfs_fs_info *fs_info,
+					   struct btrfs_root *root);
+
 /* specified errno for check_tree_block */
 #define BTRFS_BAD_BYTENR		(-1)
 #define BTRFS_BAD_FSID			(-2)
@@ -1245,6 +1249,17 @@ int btrfs_setup_all_roots(struct btrfs_fs_info *fs_info, u64 root_tree_bytenr,
 	if (ret)
 		return ret;
 
+	/*
+	 * Chunk-tree reselection (restore -t): when opening with an old root
+	 * tree bytenr, use the chunk tree from the same generation so logical
+	 * addresses resolve correctly. See technical-notes/chunk-tree-reselect-invariants.md.
+	 */
+	if (root_tree_bytenr) {
+		ret = chunk_tree_reselect_for_restore(fs_info, root);
+		if (ret)
+			return ret;
+	}
+
 	if (btrfs_fs_compat_ro(fs_info, BLOCK_GROUP_TREE) ||
 	    btrfs_super_flags(sb) & BTRFS_SUPER_FLAG_CHANGING_BG_TREE) {
 		ret = btrfs_find_and_setup_root(root, fs_info,
@@ -1376,6 +1391,51 @@ static void free_map_lookup(struct cache_extent *ce)
 }
 
 FREE_EXTENT_CACHE_BASED_TREE(mapping_cache, free_map_lookup);
+
+/*
+ * For restore -t: reselect chunk tree from the same generation as the root
+ * tree so logical→physical mapping matches. Invariant: mapping_tree must match
+ * chunk_root. On failure we fall back to current chunk tree.
+ */
+static int chunk_tree_reselect_for_restore(struct btrfs_fs_info *fs_info,
+					   struct btrfs_root *root)
+{
+	struct btrfs_root_item chunk_ri;
+	struct btrfs_key key;
+	struct extent_buffer *eb;
+	struct btrfs_tree_parent_check check = { 0 };
+	int ret;
+
+	ret = btrfs_find_last_root(root, BTRFS_CHUNK_TREE_OBJECTID,
+				   &chunk_ri, &key);
+	if (ret)
+		return 0; /* no chunk root in this root tree, keep current */
+
+	check.owner_root = BTRFS_CHUNK_TREE_OBJECTID;
+	check.transid = btrfs_root_generation(&chunk_ri);
+	check.level = btrfs_root_level(&chunk_ri);
+	eb = read_tree_block(fs_info, btrfs_root_bytenr(&chunk_ri), &check);
+	if (IS_ERR(eb) || !extent_buffer_uptodate(eb)) {
+		if (!IS_ERR(eb))
+			free_extent_buffer(eb);
+		return 0;
+	}
+
+	free_extent_buffer(fs_info->chunk_root->node);
+	fs_info->chunk_root->node = eb;
+	free_mapping_cache_tree(&fs_info->mapping_tree.cache_tree);
+	ret = btrfs_read_sys_array(fs_info);
+	if (ret)
+		goto fallback;
+	ret = btrfs_read_chunk_tree(fs_info);
+	if (ret)
+		goto fallback;
+	return 0;
+fallback:
+	free_extent_buffer(fs_info->chunk_root->node);
+	fs_info->chunk_root->node = NULL;
+	return btrfs_setup_chunk_tree_and_device_map(fs_info, 0);
+}
 
 void btrfs_cleanup_all_caches(struct btrfs_fs_info *fs_info)
 {

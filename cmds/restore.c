@@ -1225,7 +1225,7 @@ static struct btrfs_root *open_fs(const char *dev, u64 root_location,
 		oca.sb_bytenr = bytenr;
 		oca.root_tree_bytenr = root_location;
 		oca.flags = OPEN_CTREE_PARTIAL | OPEN_CTREE_NO_BLOCK_GROUPS |
-			    OPEN_CTREE_ALLOW_TRANSID_MISMATCH;
+			    OPEN_CTREE_ALLOW_TRANSID_MISMATCH | OPEN_CTREE_RESTORE;
 		fs_info = open_ctree_fs_info(&oca);
 		if (fs_info)
 			break;
